@@ -1,0 +1,18 @@
+{
+  "name": "todo-app",
+  "version": "1.0.0",
+  "description": "Serverless To-Do Application",
+  "scripts": {
+    "test": "jest",
+    "build": "sam build",
+    "deploy": "sam deploy --guided"
+  },
+  "dependencies": {
+    "uuid": "^9.0.0",
+    "aws-sdk": "^2.1467.0"
+  },
+  "devDependencies": {
+    "jest": "^29.0.0",
+    "aws-sdk-mock": "^5.6.0"
+  }
+}

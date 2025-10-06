@@ -1,0 +1,12 @@
+{
+  "name": "create-task",
+  "version": "1.0.0",
+  "description": "Lambda function to create tasks in DynamoDB",
+  "main": "index.js",
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.614.0"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  }
+}

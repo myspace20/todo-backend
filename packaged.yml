@@ -1,0 +1,432 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless To-Do App
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 256
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: TodoUserPool
+      AutoVerifiedAttributes:
+      - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      Schema:
+      - Name: email
+        AttributeDataType: String
+        Mutable: false
+        Required: true
+      LambdaConfig:
+        PostConfirmation:
+          Fn::GetAtt:
+          - PostConfirmationLambda
+          - Arn
+    Metadata:
+      SamResourceId: UserPool
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: TodoAppClient
+      UserPoolId:
+        Ref: UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+      - ALLOW_USER_PASSWORD_AUTH
+      - ALLOW_REFRESH_TOKEN_AUTH
+    Metadata:
+      SamResourceId: UserPoolClient
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: TodoNotifications
+    Metadata:
+      SamResourceId: NotificationTopic
+  TodoTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: TodoTable
+      AttributeDefinitions:
+      - AttributeName: PK
+        AttributeType: S
+      - AttributeName: SK
+        AttributeType: S
+      KeySchema:
+      - AttributeName: PK
+        KeyType: HASH
+      - AttributeName: SK
+        KeyType: RANGE
+      BillingMode: PAY_PER_REQUEST
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      TimeToLiveSpecification:
+        AttributeName: TTL
+        Enabled: true
+    Metadata:
+      SamResourceId: TodoTable
+  ExpiryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: TodoExpiryQueue.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+    Metadata:
+      SamResourceId: ExpiryQueue
+  PostConfirmationLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: PostConfirmationLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/871035fde2634bdde563b8a0f79f81fa
+      Role:
+        Fn::GetAtt:
+        - PostConfirmationLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          NOTIFICATION_TOPIC_ARN:
+            Ref: NotificationTopic
+    Metadata:
+      SamResourceId: PostConfirmationLambda
+  PostConfirmationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: SNSSubscribe
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: sns:Subscribe
+            Resource:
+              Ref: NotificationTopic
+    Metadata:
+      SamResourceId: PostConfirmationLambdaRole
+  PostConfirmationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Ref: PostConfirmationLambda
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn:
+        Fn::GetAtt:
+        - UserPool
+        - Arn
+    Metadata:
+      SamResourceId: PostConfirmationInvokePermission
+  StreamProcessorLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: StreamProcessorLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/60fcbd3948f5f9fb65f452b64112ed0a
+      Role:
+        Fn::GetAtt:
+        - StreamProcessorLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          EXPIRY_QUEUE_URL:
+            Fn::GetAtt:
+            - ExpiryQueue
+            - QueueUrl
+    Metadata:
+      SamResourceId: StreamProcessorLambda
+  StreamProcessorLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: DynamoDBStreamAndSQS
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - dynamodb:DescribeStream
+            - dynamodb:GetRecords
+            - dynamodb:GetShardIterator
+            - dynamodb:ListStreams
+            Resource:
+              Fn::GetAtt:
+              - TodoTable
+              - StreamArn
+          - Effect: Allow
+            Action: sqs:SendMessage
+            Resource:
+              Fn::GetAtt:
+              - ExpiryQueue
+              - Arn
+    Metadata:
+      SamResourceId: StreamProcessorLambdaRole
+  StreamEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::GetAtt:
+        - TodoTable
+        - StreamArn
+      FunctionName:
+        Ref: StreamProcessorLambda
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 300
+    Metadata:
+      SamResourceId: StreamEventSource
+  ExpiryHandlerLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ExpiryHandlerLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/424e3abcd6fe576be2f71013885f8f46
+      Role:
+        Fn::GetAtt:
+        - ExpiryHandlerLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          TODO_TABLE_NAME: TodoTable
+          NOTIFICATION_TOPIC_ARN:
+            Ref: NotificationTopic
+    Metadata:
+      SamResourceId: ExpiryHandlerLambda
+  ExpiryHandlerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: DynamoDBAndSNSAndSQS
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:BatchWriteItem
+            Resource:
+              Fn::GetAtt:
+              - TodoTable
+              - Arn
+          - Effect: Allow
+            Action: sns:Publish
+            Resource:
+              Ref: NotificationTopic
+          - Effect: Allow
+            Action:
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:GetQueueAttributes
+            Resource:
+              Fn::GetAtt:
+              - ExpiryQueue
+              - Arn
+    Metadata:
+      SamResourceId: ExpiryHandlerLambdaRole
+  SqsEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::GetAtt:
+        - ExpiryQueue
+        - Arn
+      FunctionName:
+        Ref: ExpiryHandlerLambda
+      BatchSize: 10
+    Metadata:
+      SamResourceId: SqsEventSource
+  TodoApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn:
+              Fn::GetAtt:
+              - UserPool
+              - Arn
+            Identity:
+              Header: Authorization
+    Metadata:
+      SamResourceId: TodoApi
+  CreateTaskLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: CreateTaskLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/76ecb9ab4baec91a3306e03eaa5ea634
+      Role:
+        Fn::GetAtt:
+        - CrudLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          TODO_TABLE_NAME: TodoTable
+      Events:
+        CreateTask:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: TodoApi
+            Path: /tasks
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+    Metadata:
+      SamResourceId: CreateTaskLambda
+  ListTasksLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ListTasksLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/3567c6ab419857fc2e4a2ec41e56615c
+      Role:
+        Fn::GetAtt:
+        - CrudLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          TODO_TABLE_NAME: TodoTable
+      Events:
+        ListTasks:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: TodoApi
+            Path: /tasks
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+    Metadata:
+      SamResourceId: ListTasksLambda
+  UpdateTaskLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: UpdateTaskLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/29a0221e07b816a0a5376908490819af
+      Role:
+        Fn::GetAtt:
+        - CrudLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          TODO_TABLE_NAME: TodoTable
+      Events:
+        UpdateTask:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: TodoApi
+            Path: /tasks/{taskId}
+            Method: PUT
+            Auth:
+              Authorizer: CognitoAuthorizer
+    Metadata:
+      SamResourceId: UpdateTaskLambda
+  DeleteTaskLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: DeleteTaskLambda
+      Handler: index.handler
+      CodeUri: s3://sm-bucket-roger-lab/bf697b06d367e2157a1371ae943661e6
+      Role:
+        Fn::GetAtt:
+        - CrudLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          TODO_TABLE_NAME: TodoTable
+      Events:
+        DeleteTask:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: TodoApi
+            Path: /tasks/{taskId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+    Metadata:
+      SamResourceId: DeleteTaskLambda
+  CrudLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: DynamoDBCrud
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:Query
+            - dynamodb:BatchWriteItem
+            Resource:
+              Fn::GetAtt:
+              - TodoTable
+              - Arn
+    Metadata:
+      SamResourceId: CrudLambdaRole
+Outputs:
+  UserPoolId:
+    Value:
+      Ref: UserPool
+  UserPoolClientId:
+    Value:
+      Ref: UserPoolClient
+  ApiUrl:
+    Value:
+      Fn::Sub: https://${TodoApi}.execute-api.${AWS::Region}.amazonaws.com/prod/
+  NotificationTopicArn:
+    Value:
+      Ref: NotificationTopic
